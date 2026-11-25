@@ -3,7 +3,7 @@ const {_electron:electron}=require('playwright'),fs=require('node:fs'),path=requ
 const {AppService}=require('../src/services/app-service.cjs');
 (async()=>{
  const packaged=!!process.env.AURA_EXECUTABLE;
- const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aura-profile-ui-')),root=path.join(dir,'workspace'),userData=path.join(dir,'private'),output=path.resolve('docs/screenshots/profiling-2026-10-29'+(packaged?'-packaged':''));fs.mkdirSync(root);fs.mkdirSync(output,{recursive:true});
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aura-profile-ui-')),root=path.join(dir,'workspace'),userData=path.join(dir,'private'),output=path.resolve(process.env.AURA_ACCEPTANCE_OUTPUT || path.join(os.tmpdir(),'aura-profile-evidence-'+Date.now()));fs.mkdirSync(root);fs.mkdirSync(output,{recursive:true});
  fs.writeFileSync(path.join(root,'slow.js'),'function slow(){let x=0;for(let i=0;i<30000000;i++)x+=Math.sqrt(i);return x;}console.log(slow());');
  fs.writeFileSync(path.join(root,'slow.py'),'def slow():\n    return sum(i*i for i in range(100000))\nprint(slow())\n');
  const seed=new AppService({userDataDir:userData});await seed.invoke('workspace:open',{path:root});await seed.invoke('settings:update',{theme:'dark',reducedMotion:true});await seed.dispose();let app;

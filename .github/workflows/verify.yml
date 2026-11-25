@@ -44,6 +44,53 @@ jobs:
         run: |
           $env:AURA_EXECUTABLE = Join-Path $PWD 'dist/win-unpacked/AuraScript.exe'
           npm run test:app
+      - name: Verify Windows installer lifecycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Get-Content package.json -Raw | ConvertFrom-Json
+          $setup = @(Get-ChildItem dist -File -Filter '*Setup*.exe')
+          if ($setup.Count -ne 1) { throw 'Expected exactly one Windows installer.' }
+          $target = Join-Path $env:RUNNER_TEMP ('AuraScript-' + [guid]::NewGuid().ToString('N'))
+          $exe = Join-Path $target 'AuraScript.exe'
+          $uninstall = Join-Path $target 'Uninstall AuraScript.exe'
+          $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          function Get-AuraRegistration {
+            Get-ItemProperty "$registry\*" | Where-Object {
+              $_.UninstallString -like ('"' + $uninstall + '"*')
+            }
+          }
+          $installer = Start-Process $setup[0].FullName -ArgumentList '/S', '/currentuser', "/D=$target" -WindowStyle Hidden -Wait -PassThru
+          if ($installer.ExitCode -ne 0 -or !(Test-Path -LiteralPath $exe) -or !(Test-Path -LiteralPath $uninstall)) {
+            throw "Silent install failed with exit code $($installer.ExitCode)."
+          }
+          try {
+            $registration = @(Get-AuraRegistration)
+            if ($registration.Count -ne 1 -or $registration[0].DisplayVersion -ne $package.version) {
+              throw 'Expected one per-user uninstall registration with the current version.'
+            }
+            $env:AURA_PACKAGE_ASAR = Join-Path $target 'resources/app.asar'
+            $env:AURA_PACKAGE_RECEIPT = Join-Path $PWD 'test-results/installed-source-match.json'
+            node scripts/verify-package.cjs
+            if ($LASTEXITCODE -ne 0) { throw 'Installed source did not match the build inputs.' }
+            $env:AURA_EXECUTABLE = $exe
+            npm run test:app
+            if ($LASTEXITCODE -ne 0) { throw 'Installed application failed its smoke test.' }
+          } finally {
+            $removed = Start-Process $uninstall -ArgumentList '/S', '/currentuser' -WindowStyle Hidden -Wait -PassThru
+            if ($removed.ExitCode -ne 0 -or (Test-Path -LiteralPath $exe) -or @(Get-AuraRegistration).Count -ne 0) {
+              throw "Uninstall cleanup failed with exit code $($removed.ExitCode)."
+            }
+          }
+          New-Item -ItemType Directory -Path test-results -Force | Out-Null
+          @{
+            version = $package.version
+            installerSha256 = (Get-FileHash -LiteralPath $setup[0].FullName).Hash
+            registration = 'passed'
+            installedSourceMatch = 'passed'
+            installedSmoke = 'passed'
+            uninstallation = 'passed'
+          } | ConvertTo-Json | Set-Content test-results/installer-lifecycle.json
       - uses: actions/upload-artifact@v4
         with:
           name: AuraScript-Windows

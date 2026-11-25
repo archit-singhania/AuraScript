@@ -2,23 +2,109 @@
 const {_electron:electron}=require('playwright');
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict');
 const {AppService}=require('../src/services/app-service.cjs');
+const {execFileSync}=require('node:child_process');
 (async()=>{
  const packaged=!!process.env.AURA_EXECUTABLE;
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'aura-engineering-ui-')),root=path.join(dir,'workspace'),userData=path.join(dir,'private');
  const output=path.resolve(process.env.AURA_ACCEPTANCE_OUTPUT || path.join(os.tmpdir(),'aura-engineering-evidence-'+new Date().toISOString().replace(/[:.]/g,'-')));fs.mkdirSync(root);fs.mkdirSync(output,{recursive:true});
  fs.writeFileSync(path.join(root,'package-lock.json'),JSON.stringify({lockfileVersion:3,packages:{'':{dependencies:{example:'1.0.0'}},'node_modules/example':{version:'1.0.0',license:'MIT'}}}));
+ fs.writeFileSync(path.join(root,'answer.ts'),'export const answer = 42;');
+ fs.writeFileSync(path.join(root,'answer.test.ts'),"import { test, expect } from 'vitest'; import { answer } from './answer'; test('fixture answer', () => expect(answer).toBe(42));");
+ fs.writeFileSync(path.join(root,'tsconfig.json'),'{"include":["*.ts"]}');
+ const git=(...args)=>execFileSync('git',['-C',root,...args],{windowsHide:true,stdio:'pipe'});
+ git('init','-q');
+ git('add','.');
+ git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','-c','commit.gpgsign=false','commit','-qm','Fixture');
  const seed=new AppService({userDataDir:userData});await seed.invoke('workspace:open',{path:root});await seed.invoke('settings:update',{theme:'dark',reducedMotion:true});await seed.dispose();let app;
  try{
   app=await electron.launch({executablePath:path.resolve(process.env.AURA_EXECUTABLE||'node_modules/electron/dist/electron.exe'),args:packaged?[]:[path.resolve('.')],env:{...process.env,AURA_TEST_DATA:userData,AURA_HEADLESS:'1'},timeout:60000});
   const page=await app.firstWindow(),errors=[];page.on('pageerror',e=>errors.push(e.message));
-  await page.locator('#nav-dependencies').click();await page.getByRole('button',{name:'Inspect saved dependencies',exact:true}).click();await page.getByRole('cell',{name:'MIT',exact:true}).waitFor();
+  async function tabTo(control) {
+    await control.waitFor();
+    for (let step = 0; step < 120; step++) {
+      if (await control.evaluate(element => element === document.activeElement)) return;
+      await page.keyboard.press('Tab');
+    }
+    assert.fail(`Keyboard could not reach ${await control.ariaSnapshot()}`);
+  }
+  async function activate(control) {
+    await tabTo(control);
+    await page.keyboard.press('Enter');
+  }
+  const dependencies=page.getByRole('navigation',{name:'Workspace navigation'}).getByRole('button',{name:'Dependency intelligence',exact:true});
+  await tabTo(dependencies);
+  await page.keyboard.press('Enter');
+  const inspectDependencies=page.getByRole('button',{name:'Inspect saved dependencies',exact:true});
+  await tabTo(inspectDependencies);
+  await page.keyboard.press('Space');
+  await page.getByRole('cell',{name:'MIT',exact:true}).waitFor();
   await page.screenshot({path:path.join(output,'dependencies-dark.png')});
-  await page.locator('#nav-environment').click();await page.getByLabel('Environment manifest JSON').fill(JSON.stringify({schemaVersion:1,pythonInterpreter:'python',runtimes:{},tools:[],setup:[]}));
-  await page.getByRole('button',{name:'Save environment manifest',exact:true}).click();await page.getByText('Manifest saved. No setup commands executed.',{exact:true}).waitFor();
+  await activate(page.locator('#nav-environment'));
+  const manifest=page.getByLabel('Environment manifest JSON');
+  await tabTo(manifest);
+  await page.keyboard.press('ControlOrMeta+A');
+  await page.keyboard.insertText(JSON.stringify({schemaVersion:1,pythonInterpreter:'python',runtimes:{},tools:[],setup:[]}));
+  await activate(page.getByRole('button',{name:'Save environment manifest',exact:true}));
+  await page.getByText('Manifest saved. No setup commands executed.',{exact:true}).waitFor();
   await page.reload();await page.locator('#nav-environment').click();assert.deepEqual(JSON.parse(await page.getByLabel('Environment manifest JSON').inputValue()).setup,[]);
   for(const [nav,title] of [['impact','Choose tests with evidence.'],['refactoring','Refactor with a reviewable boundary.']]){await page.locator('#nav-'+nav).click();await page.getByRole('heading',{name:title,exact:true}).waitFor();}
+  await page.locator('#nav-architecture').click();
+  await page.getByRole('button',{name:'Index saved workspace',exact:true}).click();
+  await page.getByText('Index saved. Re-scan after changing files.',{exact:true}).waitFor();
+  await page.locator('#nav-tests').click();
+  await page.getByLabel('Test runner',{exact:true}).selectOption('vitest');
+  await page.getByRole('checkbox',{name:/approve test discovery/}).check();
+  await page.getByRole('button',{name:'Discover tests',exact:true}).click();
+  await page.getByText(/^vitest · discover · (completed|failed) · /).waitFor();
+  const discovery=(await page.evaluate(()=>window.aura.invoke('test:list')))[0];
+  assert.equal(discovery.status,'completed',discovery.output);
+  await page.getByRole('checkbox',{name:/fixture answer/}).waitFor();
+  await page.locator('#nav-impact').click();
+  await page.getByLabel('Changed paths · one per line').fill('answer.ts');
+  await page.getByRole('button',{name:'Analyze impact',exact:true}).click();
+  await page.getByText(/answer\.test\.ts → answer\.ts/).waitFor();
+  await page.getByRole('checkbox',{name:/fixture answer/}).check();
+  await page.getByRole('checkbox',{name:/approve executing the selected tests/}).check();
+  await tabTo(page.getByRole('button',{name:'Run selected suggestions',exact:true}));
+  await page.keyboard.press('Enter');
+  await page.getByText(/Test run started:/).waitFor();
+  await page.getByRole('button',{name:'Open Tests & coverage',exact:true}).click();
+  const result=page.getByText(/^vitest · run · completed · /);
+  await result.click();
+  await page.getByRole('heading',{name:'fixture answer · passed',exact:true}).waitFor();
+  await page.locator('#nav-explorer').click();
+  await page.locator('#sidebar').getByText('answer.test.ts',{exact:true}).dblclick();
+  await page.locator('#sidebar').getByText('answer.ts',{exact:true}).dblclick();
+  await page.locator('#nav-languages').click();
+  await page.getByRole('checkbox').check();
+  await page.getByRole('button',{name:'Start JavaScript/TypeScript',exact:true}).click();
+  await page.getByText('Service state updated.',{exact:true}).waitFor();
+  await page.locator('#nav-refactoring').click();
+  await page.getByLabel('Refactoring file',{exact:true}).fill('answer.ts');
+  await page.getByLabel('Column · one based',{exact:true}).fill('14');
+  await page.getByLabel('New identifier',{exact:true}).fill('renamedAnswer');
+  await activate(page.getByRole('button',{name:'Preview rename',exact:true}));
+  await page.getByRole('button',{name:'Stage reviewed refactoring',exact:true}).waitFor();
+  assert.deepEqual((await page.locator('#page details summary').allTextContents()).sort(),['answer.test.ts','answer.ts']);
+  const preview=page.locator('details:has(summary:text-is("answer.test.ts"))');
+  await preview.locator('summary').click();
+  assert.match(await preview.locator('pre').last().textContent(),/renamedAnswer/);
+  await page.getByRole('checkbox',{name:/Trust this Git workspace/}).check();
+  await page.getByRole('button',{name:'Stage reviewed refactoring',exact:true}).click();
+  await page.getByText(/^Staged transaction /).waitFor();
+  assert.equal(fs.readFileSync(path.join(root,'answer.ts'),'utf8'),'export const answer = 42;');
+  await page.getByRole('button',{name:'Open Transactional changes',exact:true}).click();
+  await page.getByRole('button',{name:/^Inspect /}).click();
+  page.once('dialog',dialog=>dialog.accept());
+  await page.getByRole('button',{name:'Apply reviewed multi-file transaction',exact:true}).click();
+  await page.getByText('Transaction applied. Saved source and editor buffers now agree.',{exact:true}).waitFor();
+  assert.match(fs.readFileSync(path.join(root,'answer.ts'),'utf8'),/const renamedAnswer/);
+  assert.match(fs.readFileSync(path.join(root,'answer.test.ts'),'utf8'),/renamedAnswer/);
+  page.once('dialog',dialog=>dialog.accept());
+  await page.getByRole('button',{name:'Discard registered scratch worktree',exact:true}).click();
+  await page.getByText('Registered scratch removed.',{exact:true}).waitFor();
   await page.evaluate(()=>window.aura.invoke('settings:update',{theme:'light',reducedMotion:true}));await page.reload();await page.locator('#nav-dependencies').click();await page.getByRole('cell',{name:'MIT',exact:true}).waitFor();await page.screenshot({path:path.join(output,'dependencies-light.png')});
-  assert.deepEqual(errors,[]);fs.writeFileSync(path.join(output,'acceptance.json'),JSON.stringify({checkedAt:new Date().toISOString(),packaged,scope:'Electron: dependency inspection and persisted snapshot; environment save/reload; impact/refactoring empty states; light/dark captures. Service journeys are covered separately by regression tests.',errors},null,2));
+  assert.deepEqual(errors,[]);fs.writeFileSync(path.join(output,'acceptance.json'),JSON.stringify({checkedAt:new Date().toISOString(),packaged,scope:'Electron: Tab traversal and keyboard activation for dependency inspection, manifest editing and save, selected impact execution and rename preview. Environment reload, multi-file patch staging and application, scratch cleanup, light/dark captures.',errors},null,2));
   console.log('Engineering acceptance evidence:',output);
  }finally{if(app)await app.close();assert(path.dirname(dir)===os.tmpdir()&&path.basename(dir).startsWith('aura-engineering-ui-'));await fs.promises.rm(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100});}
 })().catch(e=>{console.error(e);process.exitCode=1;});
