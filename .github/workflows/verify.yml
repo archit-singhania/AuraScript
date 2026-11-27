@@ -36,7 +36,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: npm ci
+      - run: node node_modules/electron/install.js
       - run: npm run test:app
+        env: {DEBUG: 'pw:browser'}
       - run: npm run build:win
       - run: node scripts/verify-package.cjs
       - name: Test packaged executable
@@ -52,6 +54,8 @@ jobs:
           $setup = @(Get-ChildItem dist -File -Filter '*Setup*.exe')
           if ($setup.Count -ne 1) { throw 'Expected exactly one Windows installer.' }
           $target = Join-Path $env:RUNNER_TEMP ('AuraScript-' + [guid]::NewGuid().ToString('N'))
+          $installerHash = (Get-FileHash -LiteralPath $setup[0].FullName).Hash
+          Set-Content -LiteralPath ($setup[0].FullName + '.sha256') -Value "$installerHash  $($setup[0].Name)"
           $exe = Join-Path $target 'AuraScript.exe'
           $uninstall = Join-Path $target 'Uninstall AuraScript.exe'
           $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
@@ -70,31 +74,58 @@ jobs:
               throw 'Expected one per-user uninstall registration with the current version.'
             }
             $env:AURA_PACKAGE_ASAR = Join-Path $target 'resources/app.asar'
+            foreach ($relative in @('AuraScript.exe', 'resources/app.asar')) {
+              $installedHash = (Get-FileHash -LiteralPath (Join-Path $target $relative)).Hash
+              $packagedHash = (Get-FileHash -LiteralPath (Join-Path 'dist/win-unpacked' $relative)).Hash
+              if ($installedHash -ne $packagedHash) {
+                throw "Installed file differs from the verified package: $relative"
+              }
+            }
             $env:AURA_PACKAGE_RECEIPT = Join-Path $PWD 'test-results/installed-source-match.json'
             node scripts/verify-package.cjs
             if ($LASTEXITCODE -ne 0) { throw 'Installed source did not match the build inputs.' }
             $env:AURA_EXECUTABLE = $exe
+            $env:AURA_ACCEPTANCE_OUTPUT = Join-Path $PWD 'test-results/electron-installed'
             npm run test:app
             if ($LASTEXITCODE -ne 0) { throw 'Installed application failed its smoke test.' }
+            $acceptance = Get-Content (Join-Path $env:AURA_ACCEPTANCE_OUTPUT 'acceptance.json') -Raw | ConvertFrom-Json
+            if (!$acceptance.passed -or $acceptance.executable -ne $exe) {
+              throw 'Installed acceptance receipt does not identify the installed executable.'
+            }
+            $env:AURA_ACCEPTANCE_OUTPUT = Join-Path $PWD 'test-results/engineering-installed'
+            node tests/engineering-acceptance.cjs
+            if ($LASTEXITCODE -ne 0) { throw 'Installed engineering acceptance failed.' }
+            $env:AURA_ACCEPTANCE_OUTPUT = Join-Path $PWD 'test-results/profiling-installed'
+            $env:AURASCRIPT_TEST_PYTHON = (Get-Command python -CommandType Application).Source
+            node tests/profiling-acceptance.cjs
+            if ($LASTEXITCODE -ne 0) { throw 'Installed profiling acceptance failed.' }
           } finally {
             $removed = Start-Process $uninstall -ArgumentList '/S', '/currentuser' -WindowStyle Hidden -Wait -PassThru
             if ($removed.ExitCode -ne 0 -or (Test-Path -LiteralPath $exe) -or @(Get-AuraRegistration).Count -ne 0) {
               throw "Uninstall cleanup failed with exit code $($removed.ExitCode)."
             }
           }
+          if ((Get-FileHash -LiteralPath $setup[0].FullName).Hash -ne $installerHash) {
+            throw 'The installer changed during lifecycle verification.'
+          }
           New-Item -ItemType Directory -Path test-results -Force | Out-Null
           @{
             version = $package.version
-            installerSha256 = (Get-FileHash -LiteralPath $setup[0].FullName).Hash
+            installerSha256 = $installerHash
             registration = 'passed'
             installedSourceMatch = 'passed'
+            installedExecutableAndArchiveMatch = 'passed'
             installedSmoke = 'passed'
+            installedEngineering = 'passed'
+            installedProfiling = 'passed'
             uninstallation = 'passed'
           } | ConvertTo-Json | Set-Content test-results/installer-lifecycle.json
       - uses: actions/upload-artifact@v4
         with:
           name: AuraScript-Windows
-          path: dist/*.exe
+          path: |
+            dist/*.exe
+            dist/*.exe.sha256
       - uses: actions/upload-artifact@v4
         if: always()
         with:

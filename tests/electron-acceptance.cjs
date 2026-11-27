@@ -9,7 +9,9 @@ const { execFileSync, spawnSync } = require('node:child_process');
 
 const repo = path.resolve(__dirname, '..');
 const packaged = !!process.env.AURA_EXECUTABLE;
-const output = path.join(repo, 'test-results', packaged ? 'electron-packaged' : 'electron-source');
+const output = process.env.AURA_ACCEPTANCE_OUTPUT
+  ? path.resolve(process.env.AURA_ACCEPTANCE_OUTPUT)
+  : path.join(repo, 'test-results', packaged ? 'electron-packaged' : 'electron-source');
 const screenshots = path.join(repo, 'docs', 'screenshots');
 const checks = [];
 let app;
@@ -81,8 +83,10 @@ async function capture(name) {
   const bytes = Buffer.from(encoded, 'base64');
   assert(bytes.length > 10000, 'Application capture was unexpectedly empty');
   await fs.writeFile(path.join(output, name), bytes);
-  await fs.mkdir(screenshots, { recursive: true });
-  await fs.writeFile(path.join(screenshots, `${packaged ? 'packaged' : 'source'}-${name}`), bytes);
+  if (process.env.AURA_UPDATE_DOC_SCREENSHOTS === '1') {
+    await fs.mkdir(screenshots, { recursive: true });
+    await fs.writeFile(path.join(screenshots, `${packaged ? 'packaged' : 'source'}-${name}`), bytes);
+  }
   return bytes;
 }
 
